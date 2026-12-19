@@ -561,6 +561,41 @@ def _register_overlaid_mla_worker(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("new_blocks", [None, ([9], [])])
+def test_csa_host_refreshes_ring_on_final_chunk(new_blocks):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
+        NixlBaseConnectorScheduler,
+    )
+
+    scheduler = object.__new__(NixlBaseConnectorScheduler)
+    scheduler._stage_csa = True
+    req = SimpleNamespace(
+        num_computed_tokens=0, num_prompt_tokens=10, kv_transfer_params={}
+    )
+    scheduler._reqs_need_save = {"r": req}
+    scheduler._kv_cache_manager = MagicMock()
+    lookup = scheduler._kv_cache_manager.get_block_ids_for_computed_tokens
+    lookup.return_value = ([7, 9] if new_blocks else [7], [42])
+    scheduler.get_exchange_clipped_blocks = MagicMock(side_effect=lambda ids, **kw: ids)
+    cached = SimpleNamespace(req_ids=["r"], new_block_ids=[([7], [42])])
+    step = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=cached,
+        num_scheduled_tokens={"r": 8},
+    )
+    meta = NixlConnectorMetadata()
+    scheduler._build_save_meta(meta, step)
+    assert not meta.reqs_to_save
+    req.num_computed_tokens = 8
+    step.num_scheduled_tokens["r"] = 2
+    cached.new_block_ids = [new_blocks]
+    scheduler._build_save_meta(meta, step)
+    lookup.assert_called_once_with(request_id="r", num_computed_tokens=10)
+    assert meta.reqs_to_save["r"].local_block_ids == lookup.return_value
+    assert "r" not in scheduler._reqs_need_save
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("separate", [False, True])
 def test_csa_host_staging_round_trip(separate):
     fixture = _register_overlaid_mla_worker(
