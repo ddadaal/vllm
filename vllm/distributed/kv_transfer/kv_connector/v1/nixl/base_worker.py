@@ -15,7 +15,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 import numpy as np
@@ -1497,6 +1497,36 @@ class NixlBaseConnectorWorker:
         """Initialize transfer buffer in CPU mem for accelerators
         NOT directly supported by NIXL (e.g., tpu)
         """
+        if self._is_csa_linear:
+            if (
+                not self.use_mla
+                or self._has_mamba
+                or any(g.host_resident for g in self.kv_cache_config.transfer_groups)
+            ):
+                raise NotImplementedError(
+                    "NIXL CSA-linear host staging requires device-only MLA "
+                    "without Mamba state."
+                )
+            # Mirror allocations, not individual layers: a single packed row can
+            # have overlapping views of different dtypes, offsets and strides.
+            mirrors: dict[tuple[torch.device, int], torch.Tensor] = {}
+            buffers = {}
+            for name, cache in kv_caches.items():
+                storage = cache.untyped_storage()
+                key = (cache.device, storage.data_ptr())
+                if key not in mirrors:
+                    mirrors[key] = torch.empty(
+                        storage.nbytes(), dtype=torch.uint8, device="cpu"
+                    )
+                buffers[name] = torch.empty(0, dtype=cache.dtype, device="cpu").set_(
+                    mirrors[key].untyped_storage(),
+                    cache.storage_offset(),
+                    cache.shape,
+                    cache.stride(),
+                )
+            self.host_xfer_buffers = buffers
+            return
+
         xfer_buffers: dict[str, torch.Tensor] = {}
         try:
             for layer_name, kv_cache in kv_caches.items():
@@ -1730,11 +1760,6 @@ class NixlBaseConnectorWorker:
             self._compat_backend_name(),
             transfer_mode=self._TRANSFER_MODE,
         )
-
-        if self._is_csa_linear and self.use_host_buffer:
-            raise NotImplementedError(
-                "NIXL host staging does not preserve CSA-linear shared tensors."
-            )
 
         if self.use_host_buffer:
             self.initialize_host_xfer_buffer(kv_caches=kv_caches)
@@ -3284,6 +3309,39 @@ class NixlBaseConnectorWorker:
         if nixl_agent_meta.region_mem_types is not None:
             assert len(nixl_agent_meta.region_mem_types) == num_remote_regions
 
+    def _csa_pages(self, region: int, *, host: bool) -> torch.Tensor:
+        """Map registered byte ranges onto the corresponding mirror or device."""
+        name = self.region_names[region]
+        mirror = self.host_xfer_buffers[name]
+        cache = mirror if host else self.device_kv_caches[name]
+        addr = self.kv_caches_base_addr[self.engine_id][self.tp_rank][region]
+        offset = addr - mirror.untyped_storage().data_ptr()
+        count = self.region_num_blocks[region]
+        width = self.block_len_per_layer[region]
+        stride = self.block_stride_per_layer[region]
+        storage = cache.untyped_storage()
+        # set_ can resize a storage. Never invalidate a registered pointer.
+        if offset < 0 or offset + (count - 1) * stride + width > storage.nbytes():
+            raise ValueError(f"CSA region {region} exceeds its backing storage")
+        return torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
+            storage, offset, (count, width), (stride, 1)
+        )
+
+    def _stage_csa_blocks(
+        self, groups: BlockIds, direction: Literal["d2h", "h2d"]
+    ) -> None:
+        # A view may omit padding or siblings included in a NIXL descriptor.
+        # Copy each registered page only for blocks of its owning groups.
+        assert self.copy_blocks is not None
+        for regions, ids in zip(self._group_region_indices, groups, strict=True):
+            if not regions or not ids:
+                continue
+            blocks = list(dict.fromkeys(ids))
+            device = {str(r): self._csa_pages(r, host=False) for r in regions}
+            host = {str(r): self._csa_pages(r, host=True) for r in regions}
+            src, dst = (device, host) if direction == "d2h" else (host, device)
+            self.copy_blocks(src, dst, blocks, blocks, direction)
+
     def sync_recved_kv_to_device(self, req_id: str, meta: ReqMeta):
         """Copy recved kv from host buffer to device."""
         assert self.use_host_buffer
@@ -3292,6 +3350,9 @@ class NixlBaseConnectorWorker:
         local_block_ids = meta.local_physical_block_ids
         # The h2d block copies below are intentionally synchronous.
         with gpu_sync_allowed():
+            if self._is_csa_linear:
+                self._stage_csa_blocks(local_block_ids, "h2d")
+                return
             # NIXL fills each layer's host buffer only at its own group's
             # blocks, and layers of different groups share device tensors.
             for group, block_ids in zip(
@@ -3330,6 +3391,9 @@ class NixlBaseConnectorWorker:
                         req_id,
                         ",".join(map(str, meta.local_physical_block_ids)),
                     )
+                if self._is_csa_linear:
+                    self._stage_csa_blocks(meta.local_physical_block_ids, "d2h")
+                    continue
                 # blocking
                 block_ids = [
                     block_id
@@ -3496,6 +3560,11 @@ class NixlBaseConnectorWorker:
                 continue
             if self._skip_dram_xfer and self.region_mem_types[region] == "DRAM":
                 # The shared pool is the node's host leader's to write.
+                continue
+            if self.use_host_buffer and self._is_csa_linear:
+                pages = self._csa_pages(region, host=False)
+                for block in blocks:
+                    pages[block].zero_()
                 continue
             cache = self.device_kv_caches[self.region_names[region]]
             storage = cache.untyped_storage()

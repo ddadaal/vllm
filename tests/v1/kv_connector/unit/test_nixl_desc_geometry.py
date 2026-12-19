@@ -427,7 +427,12 @@ def test_local_descriptors_follow_each_region_pool_capacity():
 
 
 def _register_overlaid_mla_worker(
-    *, push_pp: bool = False, tail_bytes: int = 0, page_covers_view: bool = True
+    *,
+    push_pp: bool = False,
+    tail_bytes: int = 0,
+    page_covers_view: bool = True,
+    csa_host: bool = False,
+    separate_pages: bool = False,
 ):
     """Register two MLA layers overlaid on one allocation.
 
@@ -463,7 +468,7 @@ def _register_overlaid_mla_worker(
     backing = allocation[: num_blocks * block_stride].view(num_blocks, block_stride)
     caches = {
         "layer.0": backing[:, :view_size],
-        "layer.1": backing[:, :view_size],
+        "layer.1": backing[:, page_size:] if separate_pages else backing[:, :view_size],
     }
     groups = [make_kv_cache_group([layer_name], spec) for layer_name in caches]
 
@@ -487,7 +492,7 @@ def _register_overlaid_mla_worker(
     worker.model_config.get_total_num_kv_heads.return_value = 1
     worker.attn_backends = [FlashMLABackend]
     worker._has_mamba = False
-    worker._is_csa_linear = False
+    worker._is_csa_linear = csa_host
     worker.vllm_config = MagicMock()
     worker.backend_name = "FLASHMLA"
     worker.num_blocks = num_blocks
@@ -517,7 +522,7 @@ def _register_overlaid_mla_worker(
     worker.block_len_per_layer = []
     worker.block_stride_per_layer = []
     worker.device_id = 0
-    worker.use_host_buffer = False
+    worker.use_host_buffer = csa_host
     worker.host_xfer_buffers = {}
     worker.device_kv_caches = {}
     worker.pp_size = 2 if push_pp else 1
@@ -525,7 +530,7 @@ def _register_overlaid_mla_worker(
     worker._has_packed_cache = False
     worker.dcp_size = 1
     worker.pcp_size = 1
-    worker.kv_buffer_device = "cuda"
+    worker.kv_buffer_device = "cpu" if csa_host else "cuda"
     worker._layer_specs = {name: spec for name in caches}
     worker.kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -553,6 +558,42 @@ def _register_overlaid_mla_worker(
         num_blocks=num_blocks,
         block_stride=block_stride,
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("separate", [False, True])
+def test_csa_host_staging_round_trip(separate):
+    fixture = _register_overlaid_mla_worker(
+        csa_host=True, tail_bytes=7, page_covers_view=separate, separate_pages=separate
+    )
+    worker = fixture.worker
+    first, second = worker.host_xfer_buffers.values()
+    assert first.untyped_storage().data_ptr() == second.untyped_storage().data_ptr()
+    assert first.untyped_storage().nbytes() == fixture.allocation.nbytes
+    assert second.storage_offset() == (32 if separate else 0)
+    assert first.stride() == second.stride() == (64, 1)
+    assert worker.region_mem_types == ["DRAM"] * (2 if separate else 1)
+    assert worker.block_len_per_layer == ([32, 32] if separate else [64])
+
+    def copy(src, dst, src_ids, dst_ids, direction):
+        for key in src:
+            dst[key][dst_ids] = src[key][src_ids]
+
+    worker.copy_blocks = copy
+    raw = fixture.allocation
+    raw.copy_(torch.arange(raw.numel(), dtype=torch.uint8))
+    original = raw.clone()
+    meta = SimpleNamespace(local_block_ids=([1], [2]))
+    worker.save_kv_to_host(SimpleNamespace(reqs_to_save={"req": meta}))
+    raw.fill_(11)
+    worker.sync_recved_kv_to_device("req", meta)
+    expected = torch.full_like(raw, 11)
+    expected[64 : 96 if separate else 128] = original[64 : 96 if separate else 128]
+    expected[160 if separate else 128 : 192] = original[160 if separate else 128 : 192]
+    assert torch.equal(raw, expected)
+    worker._zero_region_blocks([[1]] + ([[]] if separate else []))
+    expected[64 : 96 if separate else 128] = 0
+    assert torch.equal(raw, expected)
 
 
 @pytest.mark.cpu_test
