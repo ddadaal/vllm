@@ -662,6 +662,27 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
 
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
+        if self._is_csa_linear and self.use_host_buffer and self._csa_audit_dir:
+            # Save post-trimming READ pairs, not the full prefill allocation.
+            self._csa_audit(
+                dict(
+                    phase="READ",
+                    request=request_id,
+                    producer=remote_request_id,
+                    rank=int(remote_rank),
+                    by_region=by_region,
+                    ratio=block_size_ratio,
+                    pairs=[
+                        (g, pairs.remote_regions[r], local)
+                        for g, r, local in zip(
+                            pairs.group, pairs.remote, pairs.local, strict=True
+                        )
+                    ],
+                    src=remote_block_ids,
+                    dst=local_block_ids,
+                    count=len(local_block_descs_ids),
+                )
+            )
 
         # Prepare transfer with Nixl.
         handle = None

@@ -3,6 +3,7 @@
 """Base worker-side logic for the NIXL connector."""
 
 import contextlib
+import hashlib
 import itertools
 import logging
 import math
@@ -780,6 +781,10 @@ class NixlBaseConnectorWorker:
         if vllm_config.kv_transfer_config is None:
             raise ValueError("kv_transfer_config must be set for NixlConnector")
         self.kv_transfer_config = vllm_config.kv_transfer_config
+        # Opt-in diagnostic only. These records contain hashes, never KV bytes.
+        self._csa_audit_dir = self.kv_transfer_config.get_from_extra_config(
+            "csa_audit_dir", None
+        )
 
         self.nixl_backends = vllm_config.kv_transfer_config.get_from_extra_config(
             "backends", ["UCX"]
@@ -3327,20 +3332,64 @@ class NixlBaseConnectorWorker:
             storage, offset, (count, width), (stride, 1)
         )
 
+    def _csa_audit(self, record: dict[str, Any]) -> None:
+        path = os.path.join(self._csa_audit_dir, f"rank-{self.tp_rank}.jsonl")
+        with open(path, "ab") as out:
+            out.write(msgspec.json.encode(record) + b"\n")
+
+    def _audit_csa_pages(
+        self,
+        request: str,
+        phase: str,
+        group: int,
+        blocks: list[int],
+        pages: dict[str, torch.Tensor],
+    ) -> None:
+        # Independent gathers before/after the actual copy. Bound GPU scratch
+        # space even for million-token prompts. Include padding sent by NIXL.
+        for region, view in pages.items():
+            width = view.shape[1]
+            batch = max(1, (16 << 20) // width)
+            for start in range(0, len(blocks), batch):
+                ids = blocks[start : start + batch]
+                idx = torch.tensor(ids, device=view.device, dtype=torch.long)
+                rows = view.index_select(0, idx).cpu().numpy()
+                self._csa_audit(
+                    dict(
+                        request=request,
+                        phase=phase,
+                        group=group,
+                        region=int(region),
+                        width=width,
+                        ids=ids,
+                        hashes=[hashlib.sha256(row).hexdigest() for row in rows],
+                    )
+                )
+
     def _stage_csa_blocks(
-        self, groups: BlockIds, direction: Literal["d2h", "h2d"]
+        self, groups: BlockIds, direction: Literal["d2h", "h2d"], request: str
     ) -> None:
         # A view may omit padding or siblings included in a NIXL descriptor.
         # Copy each registered page only for blocks of its owning groups.
         assert self.copy_blocks is not None
-        for regions, ids in zip(self._group_region_indices, groups, strict=True):
+        for group, (regions, ids) in enumerate(
+            zip(self._group_region_indices, groups, strict=True)
+        ):
             if not regions or not ids:
                 continue
             blocks = list(dict.fromkeys(ids))
             device = {str(r): self._csa_pages(r, host=False) for r in regions}
             host = {str(r): self._csa_pages(r, host=True) for r in regions}
             src, dst = (device, host) if direction == "d2h" else (host, device)
+            if self._csa_audit_dir:
+                self._audit_csa_pages(
+                    request, "A" if direction == "d2h" else "C", group, blocks, src
+                )
             self.copy_blocks(src, dst, blocks, blocks, direction)
+            if self._csa_audit_dir:
+                self._audit_csa_pages(
+                    request, "B" if direction == "d2h" else "D", group, blocks, dst
+                )
 
     def sync_recved_kv_to_device(self, req_id: str, meta: ReqMeta):
         """Copy recved kv from host buffer to device."""
@@ -3351,7 +3400,7 @@ class NixlBaseConnectorWorker:
         # The h2d block copies below are intentionally synchronous.
         with gpu_sync_allowed():
             if self._is_csa_linear:
-                self._stage_csa_blocks(local_block_ids, "h2d")
+                self._stage_csa_blocks(local_block_ids, "h2d", req_id)
                 return
             # NIXL fills each layer's host buffer only at its own group's
             # blocks, and layers of different groups share device tensors.
@@ -3392,7 +3441,7 @@ class NixlBaseConnectorWorker:
                         ",".join(map(str, meta.local_physical_block_ids)),
                     )
                 if self._is_csa_linear:
-                    self._stage_csa_blocks(meta.local_physical_block_ids, "d2h")
+                    self._stage_csa_blocks(meta.local_physical_block_ids, "d2h", req_id)
                     continue
                 # blocking
                 block_ids = [

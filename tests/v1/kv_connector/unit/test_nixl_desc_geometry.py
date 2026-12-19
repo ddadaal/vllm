@@ -493,6 +493,7 @@ def _register_overlaid_mla_worker(
     worker.attn_backends = [FlashMLABackend]
     worker._has_mamba = False
     worker._is_csa_linear = csa_host
+    worker._csa_audit_dir = None
     worker.vllm_config = MagicMock()
     worker.backend_name = "FLASHMLA"
     worker.num_blocks = num_blocks
@@ -593,6 +594,32 @@ def test_csa_host_refreshes_ring_on_final_chunk(new_blocks):
     lookup.assert_called_once_with(request_id="r", num_computed_tokens=10)
     assert meta.reqs_to_save["r"].local_block_ids == lookup.return_value
     assert "r" not in scheduler._reqs_need_save
+
+
+@pytest.mark.cpu_test
+def test_csa_host_audit_detects_single_byte_change(tmp_path):
+    fixture = _register_overlaid_mla_worker(csa_host=True, separate_pages=True)
+    worker = fixture.worker
+    worker._csa_audit_dir = str(tmp_path)
+
+    def copy(src, dst, src_ids, dst_ids, direction):
+        for key in src:
+            dst[key][dst_ids] = src[key][src_ids]
+
+    worker.copy_blocks = copy
+    meta = SimpleNamespace(local_block_ids=([1, 3], []))
+    worker.save_kv_to_host(SimpleNamespace(reqs_to_save={"p": meta}))
+    worker.host_xfer_buffers["layer.0"][3, 1] = 1
+    worker.sync_recved_kv_to_device("d", meta)
+    records = [
+        msgspec.json.decode(line)
+        for line in (tmp_path / "rank-0.jsonl").read_bytes().splitlines()
+    ]
+    assert [r["phase"] for r in records] == list("ABCD")
+    assert all(r["ids"] == [1, 3] and r["width"] == 32 for r in records)
+    a, b, c, d = (r["hashes"] for r in records)
+    assert a == b and c == d
+    assert b[0] == c[0] and b[1] != c[1]
 
 
 @pytest.mark.cpu_test
